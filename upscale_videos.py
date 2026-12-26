@@ -1,4 +1,4 @@
-import os, sys, json, time, math, shutil, requests
+import os, sys, json, time, math, shutil, subprocess, requests
 import cloudinary, cloudinary.uploader
 from gradio_client import Client, handle_file
 from gradio_client.exceptions import AppError
@@ -8,7 +8,6 @@ CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY", "")
 CLOUDINARY_API_SECRET = os.environ.get("CLOUDINARY_API_SECRET", "")
 JOBS_URL = os.environ.get("JOBS_URL", "").strip()
 RUN_ID = os.environ.get("RUN_ID", "run_unknown")
-HF_TOKEN = os.environ.get("HF_TOKEN", "").strip() or None
 
 cloudinary.config(
     cloud_name=CLOUDINARY_CLOUD_NAME,
@@ -25,6 +24,7 @@ FAILED_FILE = "failed_jobs.json"
 VIDEOS_PER_JOB = 1
 MAX_RETRIES = 5
 WAIT_SECONDS = 15
+SCALE = "4x"   # 🔥 FIXED 4X (bina HF token)
 
 for d in [INPUT_DIR, OUT_DIR]:
     os.makedirs(d, exist_ok=True)
@@ -50,7 +50,7 @@ JOBS = load_jobs()
 def make_client():
     for attempt in range(1, 4):
         try:
-            return Client(SPACE_ID, token=HF_TOKEN) if HF_TOKEN else Client(SPACE_ID)
+            return Client(SPACE_ID)   # No HF token (anonymous)
         except Exception as e:
             print(f"❌ Client error try {attempt}/3: {str(e)[:120]}")
             time.sleep(10)
@@ -64,6 +64,58 @@ def download_video(url, path):
         for chunk in r.iter_content(8192):
             f.write(chunk)
     return path
+
+
+def get_video_dims(path):
+    try:
+        r = subprocess.run(
+            f'ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 "{path}"',
+            shell=True, capture_output=True, text=True
+        )
+        out = r.stdout.strip().split(",")
+        if len(out) >= 2:
+            return int(out[0]), int(out[1])
+    except Exception:
+        pass
+    return None, None
+
+
+def prep_input_for_4k_cap(local_in, block_id):
+    """
+    Space output 4K UHD cap (~3840x2160 / 8.29M pixels) rakhta hai.
+    Agar 4x karne pe output 4K cap se bahar jaye (e.g. 1024x576 -> 4096x2304),
+    toh input ko halka downscale karke 960x540 bana dete hain -> 4x = 3840x2160.
+    """
+    w, h = get_video_dims(local_in)
+    if not w or not h:
+        return local_in
+
+    out_w, out_h = w * 4, h * 4
+    MAX_W, MAX_H = 3840, 2160
+    MAX_PIXELS = MAX_W * MAX_H
+
+    if out_w <= MAX_W and out_h <= MAX_H and (out_w * out_h) <= MAX_PIXELS:
+        return local_in
+
+    # Downscale factor so 4x fits inside 4K
+    scale_factor = min(MAX_W / out_w, MAX_H / out_h)
+    new_w = max(2, int(w * scale_factor) // 2 * 2)
+    new_h = max(2, int(h * scale_factor) // 2 * 2)
+
+    adjusted = os.path.join(INPUT_DIR, f"{block_id}_4k_fit.mp4")
+    print(f"   📐 4x output {out_w}x{out_h} > 4K cap — input ko {new_w}x{new_h} karke 4x karenge")
+    cmd = [
+        "ffmpeg", "-y", "-i", local_in,
+        "-vf", f"scale={new_w}:{new_h}",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+        "-c:a", "aac", "-b:a", "128k",
+        adjusted
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode == 0 and os.path.exists(adjusted):
+        return adjusted
+    print(f"   ⚠️ Downscale fail — original input use karenge: {r.stderr[-200:]}")
+    return local_in
 
 
 def upload_to_cloudinary(local_path, block_id):
@@ -104,7 +156,7 @@ def main():
     end = min(start + VIDEOS_PER_JOB, len(JOBS))
     my_jobs = JOBS[start:end]
 
-    print(f"🔁 Job {machine_id}/{total_jobs} | Jobs: {len(my_jobs)} | RUN_ID: {RUN_ID}")
+    print(f"🔁 Job {machine_id}/{total_jobs} | Jobs: {len(my_jobs)} | RUN_ID: {RUN_ID} | SCALE: {SCALE}")
 
     client = make_client()
     failed = []
@@ -113,10 +165,8 @@ def main():
     for i, job in enumerate(my_jobs, 1):
         block_id = job.get("block_id")
         video_url = job.get("video_url") or job.get("url")
-        video_type = job.get("video_type", "long")
-        factor = job.get("upscale_factor") or ("4x" if video_type == "short" else "2x")
 
-        print(f"\n🎬 Job {i}/{len(my_jobs)} | block={block_id} | type={video_type} | factor={factor}")
+        print(f"\n🎬 Job {i}/{len(my_jobs)} | block={block_id} | 4x")
 
         if not block_id or not video_url:
             print("⚠️ block_id/video_url missing — skip")
@@ -133,15 +183,21 @@ def main():
             failed.append(job)
             continue
 
+        # 4K cap safety pre-scale
+        prepped_in = prep_input_for_4k_cap(local_in, block_id)
+
         success = False
         for attempt in range(1, MAX_RETRIES + 1):
             try:
-                print(f"⏳ Try {attempt}/{MAX_RETRIES} — RelayVSR upscale {factor}...")
+                print(f"⏳ Try {attempt}/{MAX_RETRIES} — RelayVSR 4x (no HF token)...")
+
+                # 🔥 CONFIRMED SIGNATURE: video_path=..., scale="4x", api_name="/upscale_video"
                 result = client.predict(
-                    handle_file(local_in),
-                    factor,
+                    video_path=handle_file(prepped_in),
+                    scale=SCALE,
                     api_name="/upscale_video",
                 )
+
                 video_path = extract_video_path(result)
                 if not video_path or not os.path.exists(str(video_path)):
                     raise RuntimeError(f"Video path missing: {video_path}")
@@ -160,7 +216,7 @@ def main():
                 err = str(e).lower()
                 print(f"⚠️ AppError (Try {attempt}/{MAX_RETRIES}): {str(e)[:150]}")
                 if "quota" in err or "runs limit" in err or "zerogpu" in err or "capacity" in err:
-                    print("⏸️ Space quota/capacity issue — next try...")
+                    print("⏸️ ZeroGPU quota/capacity — next try...")
                 if attempt < MAX_RETRIES:
                     time.sleep(WAIT_SECONDS)
             except Exception as e:
