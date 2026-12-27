@@ -24,7 +24,7 @@ FAILED_FILE = "failed_jobs.json"
 VIDEOS_PER_JOB = 1
 MAX_RETRIES = 5
 WAIT_SECONDS = 15
-SCALE = "4x"   # 🔥 FIXED 4X (bina HF token)
+SCALE = "4x"   # 🔥 Confirmed working 4x
 
 for d in [INPUT_DIR, OUT_DIR]:
     os.makedirs(d, exist_ok=True)
@@ -50,7 +50,7 @@ JOBS = load_jobs()
 def make_client():
     for attempt in range(1, 4):
         try:
-            return Client(SPACE_ID)   # No HF token (anonymous)
+            return Client(SPACE_ID)   # 🔥 No HF Token needed
         except Exception as e:
             print(f"❌ Client error try {attempt}/3: {str(e)[:120]}")
             time.sleep(10)
@@ -82,9 +82,8 @@ def get_video_dims(path):
 
 def prep_input_for_4k_cap(local_in, block_id):
     """
-    Space output 4K UHD cap (~3840x2160 / 8.29M pixels) rakhta hai.
-    Agar 4x karne pe output 4K cap se bahar jaye (e.g. 1024x576 -> 4096x2304),
-    toh input ko halka downscale karke 960x540 bana dete hain -> 4x = 3840x2160.
+    4K UHD cap safety:
+    1024x576 * 4x = 4096x2304 (4K se bahar) -> input ko 960x540 karke 4x = 3840x2160 karo.
     """
     w, h = get_video_dims(local_in)
     if not w or not h:
@@ -97,7 +96,6 @@ def prep_input_for_4k_cap(local_in, block_id):
     if out_w <= MAX_W and out_h <= MAX_H and (out_w * out_h) <= MAX_PIXELS:
         return local_in
 
-    # Downscale factor so 4x fits inside 4K
     scale_factor = min(MAX_W / out_w, MAX_H / out_h)
     new_w = max(2, int(w * scale_factor) // 2 * 2)
     new_h = max(2, int(h * scale_factor) // 2 * 2)
@@ -183,17 +181,16 @@ def main():
             failed.append(job)
             continue
 
-        # 4K cap safety pre-scale
         prepped_in = prep_input_for_4k_cap(local_in, block_id)
 
         success = False
         for attempt in range(1, MAX_RETRIES + 1):
             try:
-                print(f"⏳ Try {attempt}/{MAX_RETRIES} — RelayVSR 4x (no HF token)...")
+                print(f"⏳ Try {attempt}/{MAX_RETRIES} — RelayVSR 4x (dict video_path, no HF token)...")
 
-                # 🔥 CONFIRMED SIGNATURE: video_path=..., scale="4x", api_name="/upscale_video"
+                # 🔥 FIXED: dict {"video": handle_file(...)} format
                 result = client.predict(
-                    video_path=handle_file(prepped_in),
+                    video_path={"video": handle_file(prepped_in)},
                     scale=SCALE,
                     api_name="/upscale_video",
                 )
