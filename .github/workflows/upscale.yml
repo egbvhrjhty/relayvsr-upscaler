@@ -8,11 +8,11 @@ on:
         required: true
         type: string
       run_id:
-        description: "Run ID (same across retry rounds)"
+        description: "Run ID"
         required: true
         type: string
       retry_round:
-        description: "Retry round number"
+        description: "Retry round"
         required: false
         default: "0"
         type: string
@@ -25,25 +25,84 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Calculate Jobs Automatically
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install cloudinary & requests
+        run: pip install -q cloudinary requests
+
+      - name: Calculate Jobs Automatically (250 per chunk)
         id: calc
         env:
           JOBS_URL: ${{ inputs.jobs_url }}
+          RUN_ID: ${{ inputs.run_id }}
+          RETRY_ROUND: ${{ inputs.retry_round }}
+          CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
+          CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
+          CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python3 -c '
-          import json, math, os, urllib.request
+          import json, math, os, time, urllib.request, cloudinary, cloudinary.uploader, requests
 
           VIDEOS_PER_JOB = 1
+          MAX_JOBS_PER_RUN = 250
+
           url = os.environ["JOBS_URL"]
           req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
           with urllib.request.urlopen(req, timeout=60) as resp:
               data = json.loads(resp.read().decode("utf-8"))
 
-          total_prompts = len(data)
-          total_jobs = max(1, math.ceil(total_prompts / VIDEOS_PER_JOB))
+          total_jobs_input = len(data)
+          chunk = data[:MAX_JOBS_PER_RUN]
+          remaining = data[MAX_JOBS_PER_RUN:]
+
+          total_jobs = max(1, math.ceil(len(chunk) / VIDEOS_PER_JOB))
           machines = list(range(1, total_jobs + 1))
 
-          print(f"Round ${{ inputs.retry_round }} | Total Jobs: {total_prompts} | Total Machines: {total_jobs}")
+          print(f"Round ${{ inputs.retry_round }} | Total Jobs: {total_jobs_input} | This chunk: {len(chunk)} | Next chunk remaining: {len(remaining)}")
+
+          if remaining:
+              run_id = os.environ["RUN_ID"]
+              cloudinary.config(
+                  cloud_name=os.environ["CLOUDINARY_CLOUD_NAME"],
+                  api_key=os.environ["CLOUDINARY_API_KEY"],
+                  api_secret=os.environ["CLOUDINARY_API_SECRET"],
+                  secure=True,
+              )
+              res = cloudinary.uploader.upload(
+                  json.dumps(remaining, ensure_ascii=False).encode("utf-8"),
+                  resource_type="raw",
+                  public_id=f"upscale_jobs/{run_id}_chunk_{int(time.time())}",
+                  overwrite=True,
+              )
+              next_url = res["secure_url"]
+              print("☁️ Next chunk URL:", next_url)
+
+              token = os.environ.get("GH_PAT", "").strip()
+              if token:
+                  repo = os.environ["GITHUB_REPOSITORY"]
+                  api = f"https://api.github.com/repos/{repo}/actions/workflows/upscale.yml/dispatches"
+                  headers = {
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  }
+                  payload = {
+                      "ref": "main",
+                      "inputs": {
+                          "jobs_url": next_url,
+                          "run_id": run_id,
+                          "retry_round": str(os.environ.get("RETRY_ROUND", "0")),
+                      },
+                  }
+                  r = requests.post(api, headers=headers, json=payload, timeout=60)
+                  print(f"🚀 Next chunk trigger response: {r.status_code} | {r.text[:200]}")
+              else:
+                  print("⚠️ GH_PAT missing — next chunk trigger nahi hua")
+
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"matrix={json.dumps(machines)}\n")
           '
@@ -80,7 +139,7 @@ jobs:
           RETRY_ROUND: ${{ inputs.retry_round }}
         run: python upscale_videos.py ${{ matrix.machine_id }}
 
-      - name: Upload videos artifact
+      - name: Upload upscaled artifact
         uses: actions/upload-artifact@v4
         with:
           name: upscaled-job-${{ matrix.machine_id }}
@@ -134,14 +193,14 @@ jobs:
       - name: Install dependencies
         run: pip install requests cloudinary
 
-      - name: Download all failed jobs
+      - name: Download failed jobs
         uses: actions/download-artifact@v4
         with:
           pattern: failed-jobs-*
           path: failed
         continue-on-error: true
 
-      - name: Merge failed jobs and trigger next round
+      - name: Merge failed and trigger next round
         env:
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
@@ -155,7 +214,7 @@ jobs:
           import os, glob, json, cloudinary, cloudinary.uploader, requests
 
           files = glob.glob("failed/**/failed_jobs.json", recursive=True)
-          print(f"🔎 Failed files mile: {len(files)}")
+          print(f"🔎 Failed files: {len(files)}")
 
           merged = []
           seen = set()
@@ -168,16 +227,16 @@ jobs:
                           seen.add(key)
                           merged.append(item)
               except Exception as e:
-                  print("Skip file", f, e)
+                  print("Skip", f, e)
 
-          print(f"🔎 Total merged failed jobs: {len(merged)}")
-          if len(merged) == 0:
-              print("🎉 Sab clips upscale ho gayi! Koi failed job nahi bacha.")
+          print(f"🔎 Merged failed: {len(merged)}")
+          if not merged:
+              print("🎉 Sab upscale ho gaye!")
               raise SystemExit(0)
 
           round_now = int(os.environ.get("RETRY_ROUND", "0"))
           if round_now >= 15:
-              print("⚠️ Max 15 retry rounds reached. Remaining failed:", len(merged))
+              print("⚠️ Max 15 retry rounds reached")
               raise SystemExit(0)
 
           next_round = round_now + 1
@@ -200,7 +259,7 @@ jobs:
 
           token = os.environ.get("GH_PAT", "").strip()
           if not token:
-              print("❌ GH_PAT secret missing — next round trigger nahi ho payega!")
+              print("❌ GH_PAT missing")
               raise SystemExit(1)
 
           repo = os.environ["GITHUB_REPOSITORY"]
@@ -219,8 +278,8 @@ jobs:
               },
           }
           r = requests.post(api, headers=headers, json=payload, timeout=60)
-          print(f"🚀 Next round trigger response: {r.status_code} | {r.text[:200]}")
+          print(f"🚀 Next round trigger: {r.status_code} | {r.text[:200]}")
           if r.status_code not in (200, 204):
               raise SystemExit(1)
-          print(f"✅ Round {next_round} triggered with {len(merged)} failed jobs!")
+          print(f"✅ Round {next_round} triggered with {len(merged)} failed jobs")
           '
