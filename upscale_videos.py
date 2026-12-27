@@ -3,6 +3,7 @@ import cloudinary, cloudinary.uploader
 from gradio_client import Client, handle_file
 from gradio_client.exceptions import AppError
 
+# ---------- ENV ----------
 CLOUDINARY_CLOUD_NAME = os.environ.get("CLOUDINARY_CLOUD_NAME", "")
 CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY", "")
 CLOUDINARY_API_SECRET = os.environ.get("CLOUDINARY_API_SECRET", "")
@@ -16,17 +17,18 @@ cloudinary.config(
     secure=True,
 )
 
+# ---------- CONFIG ----------
 SPACE_ID = "Upsampler/relayvsr"
+SAVE_DIR = "upscaled_videos"
 INPUT_DIR = "input_videos"
-OUT_DIR = "upscaled_videos"
 FAILED_FILE = "failed_jobs.json"
 
 VIDEOS_PER_JOB = 1
 MAX_RETRIES = 5
 WAIT_SECONDS = 15
-SCALE = "4x"   # 🔥 Confirmed working 4x
+SCALE = "4x"   # 🔥 FIXED 4X (bina HF token)
 
-for d in [INPUT_DIR, OUT_DIR]:
+for d in [SAVE_DIR, INPUT_DIR]:
     os.makedirs(d, exist_ok=True)
 
 
@@ -40,7 +42,7 @@ def load_jobs():
         return data
     if os.path.exists("jobs.json"):
         return json.load(open("jobs.json", "r", encoding="utf-8"))
-    print("❌ jobs_url / jobs.json nahi mila")
+    print("❌ jobs_url / jobs.json nahi mila!")
     return []
 
 
@@ -50,7 +52,7 @@ JOBS = load_jobs()
 def make_client():
     for attempt in range(1, 4):
         try:
-            return Client(SPACE_ID)   # 🔥 No HF Token needed
+            return Client(SPACE_ID)   # No HF token (anonymous)
         except Exception as e:
             print(f"❌ Client error try {attempt}/3: {str(e)[:120]}")
             time.sleep(10)
@@ -83,7 +85,7 @@ def get_video_dims(path):
 def prep_input_for_4k_cap(local_in, block_id):
     """
     4K UHD cap safety:
-    1024x576 * 4x = 4096x2304 (4K se bahar) -> input ko 960x540 karke 4x = 3840x2160 karo.
+    1024x576 * 4x = 4096x2304 (4K cap se bahar) -> input ko 960x540 karke 4x = 3840x2160.
     """
     w, h = get_video_dims(local_in)
     if not w or not h:
@@ -156,19 +158,25 @@ def main():
 
     print(f"🔁 Job {machine_id}/{total_jobs} | Jobs: {len(my_jobs)} | RUN_ID: {RUN_ID} | SCALE: {SCALE}")
 
+    try:
+        ip = requests.get("https://api.ipify.org", timeout=10).text.strip()
+        print(f"🌐 Job IP: {ip}")
+    except Exception:
+        pass
+
     client = make_client()
-    failed = []
-    done = 0
+    failed_list = []
+    video_count = 0
 
     for i, job in enumerate(my_jobs, 1):
         block_id = job.get("block_id")
         video_url = job.get("video_url") or job.get("url")
 
-        print(f"\n🎬 Job {i}/{len(my_jobs)} | block={block_id} | 4x")
+        print(f"\n🎬 Job {i}/{len(my_jobs)} — block: {block_id} | 4x")
 
         if not block_id or not video_url:
             print("⚠️ block_id/video_url missing — skip")
-            failed.append(job)
+            failed_list.append(job)
             continue
 
         local_in = os.path.join(INPUT_DIR, f"{block_id}.mp4")
@@ -178,17 +186,17 @@ def main():
             print(f"✅ Input saved: {local_in} ({os.path.getsize(local_in)/1024:.1f} KB)")
         except Exception as e:
             print(f"❌ Download fail: {str(e)[:150]}")
-            failed.append(job)
+            failed_list.append(job)
             continue
 
         prepped_in = prep_input_for_4k_cap(local_in, block_id)
-
         success = False
+
         for attempt in range(1, MAX_RETRIES + 1):
             try:
-                print(f"⏳ Try {attempt}/{MAX_RETRIES} — RelayVSR 4x (dict video_path, no HF token)...")
+                print(f"⏳ Try {attempt}/{MAX_RETRIES} — RelayVSR 4x (dict video_path)...")
 
-                # 🔥 FIXED: dict {"video": handle_file(...)} format
+                # 🔥 CONFIRMED FORMAT: dict {"video": handle_file(...)}
                 result = client.predict(
                     video_path={"video": handle_file(prepped_in)},
                     scale=SCALE,
@@ -199,40 +207,45 @@ def main():
                 if not video_path or not os.path.exists(str(video_path)):
                     raise RuntimeError(f"Video path missing: {video_path}")
 
-                out_file = os.path.join(OUT_DIR, f"video_{block_id}.mp4")
-                shutil.copy(video_path, out_file)
-                print(f"🎉 Upscaled save: {out_file} ({os.path.getsize(out_file)/1024:.1f} KB)")
+                filename = os.path.join(SAVE_DIR, f"video_{block_id}.mp4")
+                shutil.copy(video_path, filename)
+                video_count += 1
+                print(f"🎉 Save: {filename} ({os.path.getsize(filename)/1024:.1f} KB)")
 
-                url = upload_to_cloudinary(out_file, block_id)
-                print(f"☁️ Cloudinary: {url}")
+                try:
+                    url = upload_to_cloudinary(filename, block_id)
+                    print(f"☁️ Cloudinary: {url}")
+                except Exception as ce:
+                    print(f"⚠️ Cloudinary upload fail ({block_id}): {str(ce)[:150]}")
+
                 success = True
-                done += 1
                 break
 
             except AppError as e:
                 err = str(e).lower()
                 print(f"⚠️ AppError (Try {attempt}/{MAX_RETRIES}): {str(e)[:150]}")
                 if "quota" in err or "runs limit" in err or "zerogpu" in err or "capacity" in err:
-                    print("⏸️ ZeroGPU quota/capacity — next try...")
+                    print("⏸️ ZeroGPU quota/capacity issue — next try...")
                 if attempt < MAX_RETRIES:
                     time.sleep(WAIT_SECONDS)
+
             except Exception as e:
                 print(f"❌ Error (Try {attempt}/{MAX_RETRIES}): {str(e)[:150]}")
                 if attempt < MAX_RETRIES:
                     time.sleep(WAIT_SECONDS)
 
         if not success:
-            print(f"⏭️ {block_id} fail — failed list me")
-            failed.append(job)
+            print(f"⏭️ {block_id} 5 baar fail — skip, failed list me")
+            failed_list.append(job)
 
         time.sleep(2)
 
-    if failed:
+    if failed_list:
         with open(FAILED_FILE, "w", encoding="utf-8") as f:
-            json.dump(failed, f, ensure_ascii=False, indent=2)
-        print(f"\n📝 {len(failed)} failed jobs saved")
+            json.dump(failed_list, f, ensure_ascii=False, indent=2)
+        print(f"\n📝 {len(failed_list)} failed jobs saved in {FAILED_FILE}")
 
-    print(f"\n✅ Job {machine_id} complete: {done}/{len(my_jobs)}")
+    print(f"\n✅ Job {machine_id} complete: {video_count}/{len(my_jobs)} videos")
 
 
 if __name__ == "__main__":
