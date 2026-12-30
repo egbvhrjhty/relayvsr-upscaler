@@ -20,6 +20,7 @@ on:
 jobs:
   setup:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       matrix: ${{ steps.calc.outputs.matrix }}
     steps:
@@ -110,6 +111,7 @@ jobs:
   upscale:
     needs: setup
     runs-on: ubuntu-latest
+    timeout-minutes: 5          # 🔥 पूरा job max 5 minute (checkout + install + upscale)
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -125,7 +127,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update -qq
+          sudo apt-get update -qq -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1
           sudo apt-get install -y -qq ffmpeg
           pip install gradio_client requests cloudinary
 
@@ -141,7 +143,9 @@ jobs:
 
   collect_and_retry:
     needs: upscale
+    if: always()               # 🔥 upscale timeout/fail ho tab bhi chalega
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
 
@@ -152,18 +156,19 @@ jobs:
       - name: Install dependencies
         run: pip install requests cloudinary
 
-      - name: Merge failed jobs from Cloudinary and trigger next round
+      - name: Merge missing/failed jobs from Cloudinary and trigger next round
         env:
           CLOUDINARY_CLOUD_NAME: ${{ secrets.CLOUDINARY_CLOUD_NAME }}
           CLOUDINARY_API_KEY: ${{ secrets.CLOUDINARY_API_KEY }}
           CLOUDINARY_API_SECRET: ${{ secrets.CLOUDINARY_API_SECRET }}
+          JOBS_URL: ${{ inputs.jobs_url }}
           RUN_ID: ${{ inputs.run_id }}
           RETRY_ROUND: ${{ inputs.retry_round }}
           GH_PAT: ${{ secrets.GH_PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           python3 -c '
-          import os, json, cloudinary, cloudinary.api, cloudinary.uploader, requests
+          import os, json, urllib.request, cloudinary, cloudinary.api, cloudinary.uploader, requests
 
           cloudinary.config(
               cloud_name=os.environ["CLOUDINARY_CLOUD_NAME"],
@@ -174,32 +179,63 @@ jobs:
 
           run_id = os.environ["RUN_ID"]
           retry_round = os.environ.get("RETRY_ROUND", "0")
+          jobs_url = os.environ["JOBS_URL"]
 
-          prefix = f"upscale_failed/{run_id}_"
+          # 1. Original jobs load karo
+          req = urllib.request.Request(jobs_url, headers={"User-Agent": "Mozilla/5.0"})
+          with urllib.request.urlopen(req, timeout=60) as resp:
+              all_jobs = json.loads(resp.read().decode("utf-8"))
+
+          MAX_JOBS_PER_RUN = 250
+          chunk = all_jobs[:MAX_JOBS_PER_RUN]
+
+          # 2. Cloudinary pe already upscaled clips dekho
           res = cloudinary.api.resources(
-              resource_type="raw",
+              resource_type="video",
               type="upload",
-              prefix=prefix,
+              prefix=f"upscaled_clips/{run_id}/",
               max_results=500,
           )
+          done_ids = set()
+          for item in res.get("resources", []):
+              fname = item["public_id"].split("/")[-1]
+              if fname.startswith("video_"):
+                  done_ids.add(fname.replace("video_", ""))
 
+          print(f"☁️ Already upscaled in Cloudinary: {len(done_ids)} clips")
+
+          # 3. Jo missing hain (timeout/fail/cancel) unhe collect karo
           merged = []
           seen = set()
+          for job in chunk:
+              bid = job.get("block_id") if isinstance(job, dict) else str(job)
+              if bid and bid not in done_ids and bid not in seen:
+                  seen.add(bid)
+                  merged.append(job)
+
+          # 4. Agar failed_jobs.json bhi upload hua tha to merge karo
+          res_f = cloudinary.api.resources(
+              resource_type="raw",
+              type="upload",
+              prefix=f"upscale_failed/{run_id}_",
+              max_results=500,
+          )
           suffix = f"_round_{retry_round}"
-          for item in res.get("resources", []):
+          for item in res_f.get("resources", []):
               if not item["public_id"].endswith(suffix):
                   continue
               try:
                   data = json.loads(requests.get(item["secure_url"], timeout=30).text)
                   for job in data:
-                      key = job.get("block_id") if isinstance(job, dict) else str(job)
-                      if key not in seen:
-                          seen.add(key)
+                      bid = job.get("block_id") if isinstance(job, dict) else str(job)
+                      if bid and bid not in done_ids and bid not in seen:
+                          seen.add(bid)
                           merged.append(job)
               except Exception as e:
                   print("Skip", item["public_id"], e)
 
-          print(f"🔎 Merged failed: {len(merged)}")
+          print(f"🔎 Missing/failed jobs for retry: {len(merged)} -> {[j.get('block_id') for j in merged if isinstance(j, dict)]}")
+
           if not merged:
               print("🎉 Sab upscale ho gaye!")
               raise SystemExit(0)
