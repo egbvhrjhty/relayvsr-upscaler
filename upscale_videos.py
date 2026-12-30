@@ -9,6 +9,7 @@ CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY", "")
 CLOUDINARY_API_SECRET = os.environ.get("CLOUDINARY_API_SECRET", "")
 JOBS_URL = os.environ.get("JOBS_URL", "").strip()
 RUN_ID = os.environ.get("RUN_ID", "run_unknown")
+RETRY_ROUND = os.environ.get("RETRY_ROUND", "0").strip()
 
 cloudinary.config(
     cloud_name=CLOUDINARY_CLOUD_NAME,
@@ -26,7 +27,7 @@ FAILED_FILE = "failed_jobs.json"
 VIDEOS_PER_JOB = 1
 MAX_RETRIES = 5
 WAIT_SECONDS = 15
-SCALE = "4x"   # 🔥 FIXED 4X (bina HF token)
+SCALE = "4x"   # FIXED 4X (bina HF token)
 
 for d in [SAVE_DIR, INPUT_DIR]:
     os.makedirs(d, exist_ok=True)
@@ -129,6 +130,22 @@ def upload_to_cloudinary(local_path, block_id):
     return res["secure_url"]
 
 
+def upload_failed_to_cloudinary(failed_list, machine_id):
+    if not failed_list:
+        return
+    public_id = f"upscale_failed/{RUN_ID}_machine_{machine_id}_round_{RETRY_ROUND}"
+    try:
+        cloudinary.uploader.upload(
+            json.dumps(failed_list, ensure_ascii=False).encode("utf-8"),
+            resource_type="raw",
+            public_id=public_id,
+            overwrite=True,
+        )
+        print(f"☁️ Failed jobs uploaded to Cloudinary: {public_id}")
+    except Exception as ce:
+        print(f"⚠️ Cloudinary failed-jobs upload error: {str(ce)[:150]}")
+
+
 def extract_video_path(result):
     if isinstance(result, (list, tuple)) and result:
         first = result[0]
@@ -156,7 +173,7 @@ def main():
     end = min(start + VIDEOS_PER_JOB, len(JOBS))
     my_jobs = JOBS[start:end]
 
-    print(f"🔁 Job {machine_id}/{total_jobs} | Jobs: {len(my_jobs)} | RUN_ID: {RUN_ID} | SCALE: {SCALE}")
+    print(f"🔁 Job {machine_id}/{total_jobs} | Jobs: {len(my_jobs)} | RUN_ID: {RUN_ID} | ROUND: {RETRY_ROUND} | SCALE: {SCALE}")
 
     try:
         ip = requests.get("https://api.ipify.org", timeout=10).text.strip()
@@ -194,9 +211,9 @@ def main():
 
         for attempt in range(1, MAX_RETRIES + 1):
             try:
-                print(f"⏳ Try {attempt}/{MAX_RETRIES} — RelayVSR 4x (dict video_path)...")
+                print(f"⏳ Try {attempt}/{MAX_RETRIES} — RelayVSR 4x...")
 
-                # 🔥 CONFIRMED FORMAT: dict {"video": handle_file(...)}
+                # CONFIRMED FORMAT: dict {"video": handle_file(...)}
                 result = client.predict(
                     video_path={"video": handle_file(prepped_in)},
                     scale=SCALE,
@@ -217,6 +234,12 @@ def main():
                     print(f"☁️ Cloudinary: {url}")
                 except Exception as ce:
                     print(f"⚠️ Cloudinary upload fail ({block_id}): {str(ce)[:150]}")
+                    # Agar cloudinary upload hi fail ho, to retry na karein? Actually video upscaled, but not on cloud.
+                    # Better to add to failed list so retry can try again? But Retry will re-upscale.
+                    # Let's treat cloudinary fail as failed job.
+                    failed_list.append(job)
+                    success = False
+                    break
 
                 success = True
                 break
@@ -244,6 +267,8 @@ def main():
         with open(FAILED_FILE, "w", encoding="utf-8") as f:
             json.dump(failed_list, f, ensure_ascii=False, indent=2)
         print(f"\n📝 {len(failed_list)} failed jobs saved in {FAILED_FILE}")
+        # 🔥 Naya: Cloudinary par bhi failed jobs upload karo
+        upload_failed_to_cloudinary(failed_list, machine_id)
 
     print(f"\n✅ Job {machine_id} complete: {video_count}/{len(my_jobs)} videos")
 
