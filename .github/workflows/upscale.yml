@@ -45,7 +45,7 @@ jobs:
           GH_PAT: ${{ secrets.GH_PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          python3 -c '
+          python3 << 'PYEOF'
           import json, math, os, time, urllib.request, cloudinary, cloudinary.uploader, requests
 
           VIDEOS_PER_JOB = 1
@@ -63,7 +63,8 @@ jobs:
           total_jobs = max(1, math.ceil(len(chunk) / VIDEOS_PER_JOB))
           machines = list(range(1, total_jobs + 1))
 
-          print(f"Round ${{ inputs.retry_round }} | Total Jobs: {total_jobs_input} | This chunk: {len(chunk)} | Next chunk remaining: {len(remaining)}")
+          retry_round = os.environ.get("RETRY_ROUND", "0")
+          print(f"Round {retry_round} | Total Jobs: {total_jobs_input} | This chunk: {len(chunk)} | Next chunk remaining: {len(remaining)}")
 
           if remaining:
               run_id = os.environ["RUN_ID"]
@@ -96,7 +97,7 @@ jobs:
                       "inputs": {
                           "jobs_url": next_url,
                           "run_id": run_id,
-                          "retry_round": str(os.environ.get("RETRY_ROUND", "0")),
+                          "retry_round": str(retry_round),
                       },
                   }
                   r = requests.post(api, headers=headers, json=payload, timeout=60)
@@ -106,12 +107,12 @@ jobs:
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"matrix={json.dumps(machines)}\n")
-          '
+          PYEOF
 
   upscale:
     needs: setup
     runs-on: ubuntu-latest
-    timeout-minutes: 5          # 🔥 पूरा job max 5 minute (checkout + install + upscale)
+    timeout-minutes: 5          # 🔥 पूरा job max 5 minute
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -167,7 +168,7 @@ jobs:
           GH_PAT: ${{ secrets.GH_PAT }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          python3 -c '
+          python3 << 'PYEOF'
           import os, json, urllib.request, cloudinary, cloudinary.api, cloudinary.uploader, requests
 
           cloudinary.config(
@@ -234,7 +235,8 @@ jobs:
               except Exception as e:
                   print("Skip", item["public_id"], e)
 
-          print(f"🔎 Missing/failed jobs for retry: {len(merged)} -> {[j.get('block_id') for j in merged if isinstance(j, dict)]}")
+          missing_ids = [j.get("block_id") for j in merged if isinstance(j, dict)]
+          print(f"🔎 Missing/failed jobs for retry: {len(merged)} -> {missing_ids}")
 
           if not merged:
               print("🎉 Sab upscale ho gaye!")
@@ -281,4 +283,4 @@ jobs:
           if r.status_code not in (200, 204):
               raise SystemExit(1)
           print(f"✅ Round {next_round} triggered with {len(merged)} failed jobs")
-          '
+          PYEOF
